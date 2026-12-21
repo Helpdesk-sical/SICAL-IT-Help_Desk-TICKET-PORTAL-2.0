@@ -398,6 +398,20 @@
         html #login-screen .font-mono .text-red-600{color:#ffa63a!important}
         html #login-screen #login-error{color:#ff8a6b!important}
         @media (max-width:768px){ html #login-screen{padding-left:1rem} }
+
+        /* ===== SYNC STATUS (v6) ===== */
+        .hud-group{display:flex;align-items:center;gap:.5rem;flex-wrap:wrap;justify-content:flex-end}
+        #sync-btn{cursor:pointer;font-family:'JetBrains Mono',monospace;color:var(--muted)}
+        #sync-btn:hover{color:var(--text);border-color:var(--accent)}
+        #sync-btn .sdot{width:8px;height:8px;border-radius:50%;background:#34d399;flex-shrink:0}
+        #sync-btn[data-s=syncing] .sdot{background:#ffb347;animation:pulseDot 1.2s infinite}
+        #sync-btn[data-s=syncing] i{animation:syncSpin 1s linear infinite}
+        #sync-btn[data-s=error] .sdot{background:#ff6b6b}
+        #sync-btn[data-s=error]{color:#ff8a6b;border-color:rgba(255,107,107,.5)}
+        @keyframes syncSpin{to{transform:rotate(360deg)}}
+        body.is-syncing .topbar::before{content:"";position:absolute;left:0;top:0;height:2px;width:35%;background:linear-gradient(90deg,transparent,#ffa63a,transparent);animation:syncSlide 1.1s linear infinite;z-index:3}
+        @keyframes syncSlide{from{transform:translateX(-100%)}to{transform:translateX(300%)}}
+        @media (max-width:640px){ #sync-btn.hud-live{display:inline-flex!important} }
   </style>
  </head>
  <body class="bg-slate-100 font-sans text-slate-800 min-h-screen">
@@ -482,7 +496,10 @@
     </header>
     <div class="titlebar">
      <h2 id="page-title">Dashboard Metrics</h2>
-     <div class="hud-live"><span class="pulse"></span><span>SYSTEM ONLINE</span><span class="hud-sep">|</span><span id="hud-clock">--:--:--</span></div>
+     <div class="hud-group">
+      <button type="button" id="sync-btn" class="hud-live" data-s="syncing" onclick="syncNow()" title="Sync with Google Sheet"><span class="sdot"></span><span id="sync-state">SYNCING DATA…</span><i class="fa-solid fa-rotate" style="font-size:10px"></i></button>
+      <div class="hud-live"><span class="pulse"></span><span>SYSTEM ONLINE</span><span class="hud-sep">|</span><span id="hud-clock">--:--:--</span></div>
+     </div>
     </div>
 
     <!-- Notification Panel -->
@@ -1528,21 +1545,53 @@
         ];
 
         // GOOGLE SHEET CLOUD STORAGE SYNCHRONIZATION HELPERS
+        // (v2: timeout + automatic retry, last-good cache, and a guard that stops an unsynced/empty list overwriting the Sheet)
+        const cloudState = {};   // sheet -> 'ok' (loaded from Sheet) | 'server-error' (Sheet answered with an error)
+
+        function readSheetCache(sheetName) {
+            try { const t = localStorage.getItem('sical_cache_' + sheetName); return t ? JSON.parse(t) : null; } catch (e) { return null; }
+        }
+        function writeSheetCache(sheetName, data) {
+            try { if (Array.isArray(data)) localStorage.setItem('sical_cache_' + sheetName, JSON.stringify(data)); } catch (e) { /* storage full: skip cache */ }
+        }
+
         async function fetchSheetData(sheetName) {
-            try {
-                let response = await fetch(GOOGLE_SCRIPT_URL, {
-                    method: 'POST',
-                    body: JSON.stringify({ sheet: sheetName, action: "fetchAll" })
-                });
-                let json = await response.json();
-                if (json.status === "success") return json.data;
-            } catch(e) {
-                console.error("Cloud fetch error:", e);
+            const MAX_TRIES = 3, TIMEOUT_MS = 60000;
+            for (let attempt = 1; attempt <= MAX_TRIES; attempt++) {
+                let timer = null;
+                try {
+                    const ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+                    if (ctrl) timer = setTimeout(() => ctrl.abort(), TIMEOUT_MS);
+                    let response = await fetch(GOOGLE_SCRIPT_URL, {
+                        method: 'POST',
+                        body: JSON.stringify({ sheet: sheetName, action: "fetchAll" }),
+                        signal: ctrl ? ctrl.signal : undefined
+                    });
+                    let json = await response.json();
+                    clearTimeout(timer);
+                    if (json.status === "success") {
+                        cloudState[sheetName] = 'ok';
+                        writeSheetCache(sheetName, json.data);
+                        return json.data;
+                    }
+                    cloudState[sheetName] = 'server-error';
+                    console.warn("Cloud fetch (" + sheetName + ") server said:", json);
+                    return null;
+                } catch (e) {
+                    clearTimeout(timer);
+                    console.error("Cloud fetch error (" + sheetName + ", try " + attempt + "):", e);
+                    if (attempt < MAX_TRIES) await new Promise(r => setTimeout(r, 1500 * attempt));
+                }
             }
             return null;
         }
 
         async function saveSheetData(sheetName, records) {
+            // Safety: never push to the Sheet before that sheet has been loaded from it - otherwise an empty/stale list could erase live data.
+            if (cloudState[sheetName] !== 'ok' && cloudState[sheetName] !== 'server-error') {
+                try { showToast("Still syncing with Google Sheet - this change was NOT saved. Please wait a few seconds and repeat it.", 'error'); } catch (e) {}
+                return;
+            }
             try {
                 await fetch(GOOGLE_SCRIPT_URL, {
                     method: 'POST',
@@ -1565,52 +1614,113 @@
         let addressBookList = [];
         let notifications = [];
 
+        // ---- cloud loading v2: show cached data instantly, refresh each sheet as it arrives, retry failures ----
+        const CLOUD_SHEETS = ["Users", "AssetTypes", "Locations", "Roles", "Tickets", "Assets", "AssetHistory", "AddressBook"];
+        let usersFromCache = false;
+        let usersSettleResolve;
+        const usersSettled = new Promise(r => { usersSettleResolve = r; });   // resolves when the Users cloud attempt has finished (ok or failed)
+        let cloudSyncing = false, cloudRetryCount = 0, lastSyncTime = null;
+
+        function applyCloudData(name, data) {
+            if (!data) return;
+            if (name === "Users") {
+                if (data.length > 0) usersList = data;
+            } else if (name === "AssetTypes") {
+                if (data.length > 0) assetTypesList = data.map(item => item.type || item);
+            } else if (name === "Locations") {
+                if (data.length > 0) {
+                    locationsList = data.map(item => {
+                        if (typeof item === 'string') {
+                            const smartList = ["RAJAJI SALAI", "MINJUR", "TUTICORIN", "VIZAG", "GCT POONERI"];
+                            return { name: item, company: smartList.includes(item.toUpperCase()) ? "SMART" : "SICAL" };
+                        }
+                        return { name: item.name || item.location || '', company: item.company || 'SICAL' };
+                    });
+                }
+            } else if (name === "Roles") {
+                if (data.length > 0) rolesList = data.map(item => item.role || item);
+            } else if (name === "Tickets") { ticketsList = data; }
+            else if (name === "Assets") { assetMasterList = data; }
+            else if (name === "AssetHistory") { assetHistoryList = data; }
+            else if (name === "AddressBook") { addressBookList = data; }
+        }
+
+        let renderTimer = null;
+        function scheduleRender() {
+            clearTimeout(renderTimer);
+            const run = function () {
+                // do not redraw under the user's hands while a pop-up form is open
+                if (document.querySelector('[id$="-modal"]:not(.hidden)')) { renderTimer = setTimeout(run, 1500); return; }
+                try { initApp(); } catch (e) { console.error("Render error:", e); }
+            };
+            renderTimer = setTimeout(run, 150);
+        }
+
+        function setSyncState(state, detail) {
+            const btn = document.getElementById('sync-btn');
+            const txt = document.getElementById('sync-state');
+            document.body.classList.toggle('is-syncing', state === 'syncing');
+            if (!btn || !txt) return;
+            btn.setAttribute('data-s', state);
+            if (state === 'syncing') { txt.textContent = 'SYNCING DATA…'; btn.title = 'Loading from Google Sheet…'; }
+            else if (state === 'ok') {
+                const t = new Date().toLocaleTimeString('en-IN', { hour12: false, hour: '2-digit', minute: '2-digit' });
+                txt.textContent = 'SYNCED ' + t;
+                btn.title = 'Tickets: ' + ticketsList.length + '  |  Assets: ' + assetMasterList.length + '  -  click to sync again';
+            } else {
+                txt.textContent = 'SYNC FAILED - RETRY';
+                btn.title = 'Could not load: ' + (detail || []).join(', ') + '. Click to retry now.';
+            }
+        }
+
+        async function loadSheetInto(name) {
+            const data = await fetchSheetData(name);
+            if (name === "Users") {
+                if (data !== null && data.length === 0) {
+                    // Sheet answered successfully and is genuinely empty -> seed the default admin (the only safe case)
+                    usersList = [DEFAULT_ADMIN];
+                    saveUsers();
+                }
+            }
+            if (data === null) { if (name === "Users") usersSettleResolve(); return false; }
+            applyCloudData(name, data);
+            if (name === "Users") { checkPersistedSession(); usersSettleResolve(); }
+            scheduleRender();
+            return true;
+        }
+
+        async function syncAll(names) {
+            if (cloudSyncing) return;
+            cloudSyncing = true;
+            names = names || CLOUD_SHEETS;
+            setSyncState('syncing');
+            let results = [];
+            try { results = await Promise.all(names.map(loadSheetInto)); }
+            catch (e) { console.error("Sync error:", e); results = names.map(() => false); }
+            cloudSyncing = false;
+            const failed = names.filter((n, i) => !results[i] && cloudState[n] !== 'server-error');
+            if (failed.length === 0) {
+                cloudRetryCount = 0; lastSyncTime = Date.now();
+                setSyncState('ok');
+                checkPersistedSession();
+            } else {
+                setSyncState('error', failed);
+                if (cloudRetryCount < 4) { cloudRetryCount++; setTimeout(() => syncAll(failed), 15000); }
+            }
+        }
+        function syncNow() { cloudRetryCount = 0; syncAll(CLOUD_SHEETS); }
+
         async function initializeCloudData() {
             checkPersistedSession();
-
-            const [cloudUsers, cloudAssetTypes, cloudLocations, cloudRoles, cloudTickets, cloudAssets, cloudHistory, cloudAddressBook] = await Promise.all([
-                fetchSheetData("Users"),
-                fetchSheetData("AssetTypes"),
-                fetchSheetData("Locations"),
-                fetchSheetData("Roles"),
-                fetchSheetData("Tickets"),
-                fetchSheetData("Assets"),
-                fetchSheetData("AssetHistory"),
-                fetchSheetData("AddressBook")
-            ]);
-
-            if (cloudUsers && cloudUsers.length > 0) {
-                usersList = cloudUsers;
-            } else {
-                usersList = [DEFAULT_ADMIN];
-                saveUsers();
-            }
-
-            if (cloudAssetTypes && cloudAssetTypes.length > 0) {
-                assetTypesList = cloudAssetTypes.map(item => item.type || item);
-            }
-
-            if (cloudLocations && cloudLocations.length > 0) {
-                locationsList = cloudLocations.map(item => {
-                    if (typeof item === 'string') {
-                        const smartList = ["RAJAJI SALAI", "MINJUR", "TUTICORIN", "VIZAG", "GCT POONERI"];
-                        return { name: item, company: smartList.includes(item.toUpperCase()) ? "SMART" : "SICAL" };
-                    }
-                    return { name: item.name || item.location || '', company: item.company || 'SICAL' };
-                });
-            }
-
-            if (cloudRoles && cloudRoles.length > 0) {
-                rolesList = cloudRoles.map(item => item.role || item);
-            }
-
-            if (cloudTickets) ticketsList = cloudTickets;
-            if (cloudAssets) assetMasterList = cloudAssets;
-            if (cloudHistory) assetHistoryList = cloudHistory;
-            if (cloudAddressBook) addressBookList = cloudAddressBook;
-
-            initApp();
-            checkPersistedSession();
+            // 1) instant paint from the last successful sync (if any)
+            let anyCache = false;
+            CLOUD_SHEETS.forEach(n => {
+                const c = readSheetCache(n);
+                if (c) { applyCloudData(n, c); anyCache = true; if (n === "Users") usersFromCache = true; }
+            });
+            if (anyCache) { checkPersistedSession(); scheduleRender(); }
+            // 2) fresh data from Google Sheet, each sheet shown as soon as it arrives
+            await syncAll(CLOUD_SHEETS);
         }
 
         function saveUsers() { 
@@ -3393,7 +3503,40 @@
     };
   })();
   </script>
-<!-- UI ENHANCEMENTS (display only - does not touch data, storage or Apps Script logic) -->
+  <!-- LOGIN: wait for the user list from Google Sheet instead of showing "invalid" while it is still loading -->
+  <script>
+  (function () {
+    var _hl = window.handleLogin;
+    if (typeof _hl !== 'function') return;
+    function onLogin() { var s = document.getElementById('login-screen'); return s && !s.classList.contains('hidden'); }
+    window.handleLogin = function (e) {
+      if (e && e.preventDefault) e.preventDefault();
+      var btn = document.querySelector('#login-screen button[type=submit]');
+      var old = btn ? btn.innerHTML : '';
+      function busy() { if (btn) { btn.disabled = true; btn.innerHTML = 'Connecting to server…'; } }
+      function idle() { if (btn) { btn.disabled = false; btn.innerHTML = old; } }
+      function attempt() { _hl({ preventDefault: function () {} }); }
+      var haveUsers = usersFromCache || cloudState.Users === 'ok';
+      if (!haveUsers) {
+        busy();
+        usersSettled.then(function () {
+          idle();
+          if (cloudState.Users !== 'ok') { try { showToast('Could not reach Google Sheet. Check the internet connection and try again.', 'error'); } catch (x) {} }
+          attempt();
+        });
+        return;
+      }
+      attempt();
+      // list came from the saved copy: if it did not match, the Sheet may have newer users/passwords - check again once it arrives
+      if (cloudState.Users !== 'ok' && onLogin()) {
+        busy();
+        usersSettled.then(function () { idle(); if (onLogin()) attempt(); });
+      }
+    };
+  })();
+  </script>
+
+  <!-- UI ENHANCEMENTS (display only - does not touch data, storage or Apps Script logic) -->
   <script>
   (function () {
     try {
@@ -3605,7 +3748,7 @@
     // ---------- config ----------
     var PROV = {
       auto:   { url: '', model: 'openai', models: ['openai'], key: false, hint: 'No key needed. This free public service can be slow or blocked on some networks - if the chat shows "offline mode", choose Gemini or Groq below (both have free keys).' },
-      gemini: { url: 'https://generativelanguage.googleapis.com/v1beta/models/', model: 'gemini-flash-latest', models: ['gemini-flash-latest', 'gemini-3.5-flash-lite', 'gemini-3.8-flash', 'gemini-3.6-flash'], key: true, hint: 'Get a free key at aistudio.google.com (keys start with AQ. or AIza), paste it above, press Save, then Test AI. Leave Model empty - it is chosen automatically.' },
+      gemini: { url: 'https://generativelanguage.googleapis.com/v1beta/models/', model: 'gemini-flash-latest', models: ['gemini-flash-latest', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-3.6-flash', 'gemini-3.8-flash', 'gemini-2.5-flash-lite', 'gemini-2.5-flash'], key: true, hint: 'Get a free key at aistudio.google.com (keys start with AQ. or AIza), paste it above, press Save, then Test AI. Leave Model empty - it is chosen automatically.' },
       groq:   { url: 'https://api.groq.com/openai/v1/chat/completions', model: 'openai/gpt-oss-20b', models: ['openai/gpt-oss-20b', 'openai/gpt-oss-120b', 'llama-3.3-70b-versatile', 'llama-3.1-8b-instant'], key: true, hint: 'Get a free key at console.groq.com/keys (starts with gsk_), paste it above, press Save, then Test AI. Leave Model empty - it is chosen automatically.' },
       pollen: { url: 'https://gen.pollinations.ai/v1/chat/completions', model: 'openai', models: ['openai'], key: true, hint: 'Use your key from enter.pollinations.ai (Pollen credits).' },
       custom: { url: '', model: '', models: [], key: true, hint: 'Any OpenAI-compatible endpoint (URL ending in /chat/completions).' }
@@ -3768,6 +3911,7 @@
       if (status === 401 || status === 403) return 'Key rejected (HTTP ' + status + '). The API key is wrong, expired or belongs to a different provider. Re-copy it (Groq keys start with gsk_, Gemini keys with AIza), paste it again and Save.' + (msg ? ' [' + msg + ']' : '');
       if (status === 404) return 'Model or URL not found (HTTP 404). Clear the Model box to use the default.' + (msg ? ' [' + msg + ']' : '');
       if (status === 429) return 'Free limit reached (HTTP 429). Wait a minute and try again.';
+      if (status === 500 || status === 502 || status === 503 || status === 504) return 'AI service busy (HTTP ' + status + ') - the provider\'s servers are overloaded right now. Please try again in a minute.';
       if (status === 400) return 'Request rejected (HTTP 400)' + (msg ? ': ' + msg : '. Clear the Model box to use the default.');
       return 'HTTP ' + status + (msg ? ': ' + msg : '');
     }
@@ -3798,13 +3942,26 @@
         .then(function (t) { t = (t || '').trim(); if (!t) throw new Error('empty reply'); return t; });
     }
     function tryModels(list, fn) {
-      var i = 0, last;
+      var i = 0, last, pass = 1, MAXPASS = 2, started = Date.now(), DEADLINE = 45000;
+      function notFound(e) { return /\(HTTP 40[04]\)/.test((e && e.message) || ''); }
+      function retryable(e) {
+        var m = (e && e.message) || '';
+        return notFound(e) || /HTTP (429|500|502|503|504)/.test(m) || /Free limit reached/.test(m) ||
+               (e && e.name === 'AbortError') || /Failed to fetch|NetworkError|Load failed/i.test(m);
+      }
       function next() {
-        if (i >= list.length) return Promise.reject(last);
+        if (i >= list.length) {
+          // every model refused: wait a moment and go round once more (busy spikes usually pass in seconds)
+          if (pass < MAXPASS && last && !notFound(last) && Date.now() - started < DEADLINE) {
+            pass++; i = 0;
+            return new Promise(function (r) { setTimeout(r, 2500); }).then(next);
+          }
+          return Promise.reject(last);
+        }
         var m = list[i++];
         return fn(m).then(function (t) { return { t: t, m: m }; }, function (e) {
           last = e;
-          if (/\(HTTP 40[04]\)/.test(e && e.message || '') && i < list.length) return next();
+          if (retryable(e) && Date.now() - started < DEADLINE) return next();
           throw e;
         });
       }
@@ -4027,5 +4184,18 @@
   </script>
   <!-- ============ END SICAL GLASS + MOTION THEME ============ -->
 
- </body>
+ 
+  <style id="sticky-header-fix">
+    /* Sticky table headers must be solid, otherwise scrolled rows show through the column names */
+    html #app-screen thead.sticky,html [id$="-modal"] thead.sticky,
+    html #app-screen thead.sticky th,html [id$="-modal"] thead.sticky th{background:var(--panel2)!important;background-image:none!important}
+    html #app-screen thead.sticky.bg-slate-900,html #app-screen thead.sticky.bg-slate-900 th{background:#1a1b20!important}
+    html.dark #app-screen thead.sticky.bg-slate-50,html.dark [id$="-modal"] thead.sticky.bg-slate-50,
+    html.dark #app-screen thead.sticky.bg-slate-50 th,html.dark [id$="-modal"] thead.sticky.bg-slate-50 th,
+    html.dark #app-screen thead.sticky,html.dark #app-screen thead.sticky th{background:#17181b!important;background-image:none!important}
+    html.dark #app-screen thead.sticky.bg-slate-900,html.dark #app-screen thead.sticky.bg-slate-900 th{background:#1a1b20!important}
+    html #app-screen thead.sticky{z-index:20!important;box-shadow:0 1px 0 var(--line),0 8px 14px -10px rgba(0,0,0,.35)}
+    html #app-screen thead.sticky th{vertical-align:middle;line-height:1.3}
+  </style>
+</body>
 </html>
